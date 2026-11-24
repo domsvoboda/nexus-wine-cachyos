@@ -718,6 +718,15 @@ static LSTATUS query_device_property( HKEY hkey, const struct device *dev, struc
         if (len < 0 || (size_t)len >= ARRAY_SIZE(id)) return ERROR_INVALID_DATA;
         return return_property_string( prop, id );
     }
+    if (!memcmp( &DEVPKEY_NAME, &prop->key, sizeof(prop->key) ))
+    {
+        /* the display name is the friendly name, falling back to the device description */
+        DWORD size = *prop->size;
+        LSTATUS err = query_named_property( hkey, L"FriendlyName", DEVPROP_TYPE_STRING, prop );
+        if (err != ERROR_NOT_FOUND) return err;
+        *prop->size = size;
+        return query_named_property( hkey, L"DeviceDesc", DEVPROP_TYPE_STRING, prop );
+    }
 
     for (UINT i = 0; i < ARRAY_SIZE(device_properties); i++)
     {
