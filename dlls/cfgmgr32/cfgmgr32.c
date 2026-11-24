@@ -710,7 +710,14 @@ static const struct property_desc device_properties[] =
 static LSTATUS query_device_property( HKEY hkey, const struct device *dev, struct property *prop )
 {
     if (!memcmp( &DEVPKEY_Device_InstanceId, &prop->key, sizeof(prop->key) ))
-        return return_property_string( prop, dev->instance );
+    {
+        WCHAR id[MAX_PATH];
+        int len = swprintf( id, ARRAY_SIZE(id), L"%s%s%s%s%s", dev->enumerator,
+                            *dev->device ? L"\\" : L"", dev->device,
+                            *dev->instance ? L"\\" : L"", dev->instance );
+        if (len < 0 || (size_t)len >= ARRAY_SIZE(id)) return ERROR_INVALID_DATA;
+        return return_property_string( prop, id );
+    }
 
     for (UINT i = 0; i < ARRAY_SIZE(device_properties); i++)
     {
