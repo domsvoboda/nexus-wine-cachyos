@@ -1,9 +1,11 @@
 MODULE  = windows.storage.dll
-IMPORTS = shell32 combase
+IMPORTS = uuid shell32 ole32 comdlg32 combase
 
 SOURCES = \
 	async.c \
 	async_private.idl \
 	classes.idl \
 	main.c \
-	streams.c
+	pickers.c \
+	streams.c \
+	vector.c

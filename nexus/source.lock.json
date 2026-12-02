@@ -9,10 +9,10 @@
     "nexus/tests/gameinput-callback.c": "dcaf7fefa68fd0bd08c24d439d0c1ac2f39c6601b03c1cc0db49b1432c1fb84c",
     "dlls/gameinput/gameinput.c": "0b87b47b1ff5dadd4c79704f87f392bc5b4dfe78901450499931c8608546096c",
     "loader/wine.inf.in": "81e7d16c58130aec836902cb5c24a6199b314a3b8d31a3fa302e1d074cca4b04",
-    "dlls/windows.storage.applicationdata/Makefile.in": "87fe136e13ec37bb0222263268548657e782eebe91804729780522bd788bbe6c",
+    "dlls/windows.storage.applicationdata/Makefile.in": "1af557f8aff1e75bbab58a35050222f2b9ac670b393b4fcdcb55fdb7ed221442",
     "dlls/windows.storage.applicationdata/applicationdata.c": "d40619b5cb289d5d1387e8c6cef0f07f6e77f6a68ab7c8ea06e230c49239804e",
-    "dlls/windows.storage.applicationdata/main.c": "2b3d19f827217923aae9dc1b8a720f49534a71206bafceaedcebe24310ad91ea",
-    "dlls/windows.storage.applicationdata/private.h": "d38b17cc6196ec8f503ac357667e7cac427a338c8a06a1bfe48a1d2dcc41822a",
+    "dlls/windows.storage.applicationdata/main.c": "8bd1b0f303a61b00e2deb5db7779241404c89d08fbff0ea676eb2e53d53e2d7c",
+    "dlls/windows.storage.applicationdata/private.h": "29c57a33236d35c8574ede7577e0e33379b813b6a203d4eb34573c1fd1954f47",
     "dlls/windows.storage.applicationdata/cachefolder.c": "6e5a7a29fb2f22d822c344cca4f56cff83b313ea54c5105e0b190f33565177d9",
     "include/appmodel.h": "768a40ba75985c54a514295de4b522a84e6f5bd984492b04088d83144d5b5c48",
     "dlls/windows.applicationmodel/package.c": "e8e5a3a9a5b3a22a270b030bd0b3814cb40e8a0a14fcd2f39060575c3434860c",
@@ -76,7 +76,7 @@
     "dlls/windows.applicationmodel/package_container_key.h": "3f4c0d604f547eb8f7263192ddfe737c883a2017887d2667b01ff0f4b81e933c",
     "dlls/windows.applicationmodel/package_deployment.h": "5985a322b3a2e4f2934e8defec42b22621d166b724b1f66c068781da5a6e53cf",
     "nexus/tools/package-register.c": "a2d2ab9ab76480bf427ff2133c073bc2af911abbab7773f5d2dd5c832eb42995",
-    "include/Makefile.in": "44cebddbd4f3e95979373fadd8c39438ae08273f7e1726b15d6a6b4104467c34",
+    "include/Makefile.in": "3b3449b45ca87e739eede964a4381ad808287c1790355b4020f1c05e5488316e",
     "include/windows.foundation.diagnostics.idl": "c5c041946e0c556aa2d21ee265ffba765942cc0dbb6b85265aca5d31afce3224",
     "dlls/windows.foundation.diagnostics/Makefile.in": "3a24d7e21fef0f6cda8eba5ee98cd2cb0380d468a53a71f2236c97b25327d161",
     "dlls/windows.foundation.diagnostics/classes.idl": "a27965912c77055d0600b7d540a641c44a4c842c12159904703c729e58d475ac",
@@ -105,6 +105,12 @@
     "include/winhttp.h": "cbe7f364d4cf232d584913089b96fe506f1546ade1fd2a3ba96a21ad828303fb",
     "include/ntddstor.h": "4d62d4a5886d7bbb658dfaa1056f8726549593fb0deed1fb2a6fe931f2b2e55f",
     "include/wine/server_protocol.h": "d227857054383670681bb8a4c1364365736539aa1abba76a97500f93824e800b",
-    "server/request_trace.h": "d91685db5a7f925c1c2f90ea0d93017d7cb8237e4194fe8f5815892875625d3b"
+    "server/request_trace.h": "d91685db5a7f925c1c2f90ea0d93017d7cb8237e4194fe8f5815892875625d3b",
+    "dlls/windows.storage/pickers.c": "bc461223545e54770e190d3262e270c9f2b2de54c72347e321373d841df02be2",
+    "dlls/windows.storage/vector.c": "6e2d5b198aec0f6f1c871111d4cd5c63ea36b5898e9384bac1fd2e788897257e",
+    "dlls/windows.storage.applicationdata/storagefile.c": "b4804f7171ac7c32b2aafbe00f8cf3e5e78e886d46300df5d71da1c8b1128d2d",
+    "include/microsoft.ui.idl": "3bda2e640e81f8e97ceb1b4b9a4abe19a2347491aff6b18a34b02f1d873a7403",
+    "include/microsoft.windows.storage.pickers.idl": "efb17fc650a4a4450a695a70415755743e07b27e7d1e72ea0d459b29f467715b",
+    "include/windows.storage.idl": "5ac8d46ae804b35854a8a0ce7869d451ce283a8f418b0febaac37ee65222e105"
   }
 }

@@ -5,4 +5,5 @@ SOURCES = \
 	applicationdata.c \
 	cachefolder.c \
 	classes.idl \
-	main.c
+	main.c \
+	storagefile.c
