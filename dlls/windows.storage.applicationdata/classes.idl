@@ -25,4 +25,5 @@ import "windows.storage.idl";
 
 namespace Windows.Storage {
     runtimeclass ApplicationData;
+    runtimeclass StorageFile;
 }

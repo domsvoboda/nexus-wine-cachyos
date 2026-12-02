@@ -26,6 +26,10 @@
 #include "windef.h"
 #include "winbase.h"
 #include "winstring.h"
+#include "objbase.h"
+#include "commdlg.h"
+#include "shlobj.h"
+#include "shobjidl.h"
 
 #include "activation.h"
 
@@ -41,6 +45,11 @@
 #include "robuffer.h"
 #include "async_private.h"
 
+#define WIDL_using_Microsoft_UI
+#define WIDL_using_Microsoft_Windows_Storage_Pickers
+#include "microsoft.ui.h"
+#include "microsoft.windows.storage.pickers.h"
+
 HRESULT async_operation_buffer_uint32_create( IUnknown *invoker, IUnknown *param, async_operation_callback callback,
         IAsyncOperationWithProgress_IBuffer_UINT32 **out );
 HRESULT async_operation_uint32_uint32_create( IUnknown *invoker, IUnknown *param, async_operation_callback callback,
@@ -48,6 +57,9 @@ HRESULT async_operation_uint32_uint32_create( IUnknown *invoker, IUnknown *param
 
 extern IActivationFactory *random_access_stream_reference_factory;
 extern IActivationFactory *memory_stream_activation_factory;
+extern IActivationFactory *file_open_picker_factory;
+
+HRESULT hstring_vector_create( IVector_HSTRING **out );
 
 #define DEFINE_IINSPECTABLE_( pfx, iface_type, impl_type, impl_from, iface_mem, expr )             \
     static inline impl_type *impl_from( iface_type *iface )                                        \

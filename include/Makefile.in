@@ -466,6 +466,8 @@ SOURCES = \
 	mfplay.idl \
 	mfreadwrite.idl \
 	mftransform.idl \
+	microsoft.ui.idl \
+	microsoft.windows.storage.pickers.idl \
 	mgmtapi.h \
 	midles.h \
 	mimeinfo.idl \
