@@ -32,6 +32,7 @@
 #include <signal.h>
 #include <spawn.h>
 #include <string.h>
+#include <strings.h>
 #include <stdlib.h>
 #include <sys/types.h>
 #include <sys/stat.h>
@@ -122,6 +123,7 @@ static const char *dll_dir;
 static const char *ntdll_dir;
 static const char *alt_build_dir;
 static SIZE_T dll_path_maxlen;
+static BOOL nexus_lock_save_sdk;
 
 const char *home_dir = NULL;
 const char *data_dir = NULL;
@@ -431,6 +433,9 @@ static void set_config_dir(void)
 static void init_paths(void)
 {
     Dl_info info;
+    const char *save_sync = getenv( "XODUS_SAVE_SYNC" );
+
+    nexus_lock_save_sdk = save_sync && !strcasecmp( save_sync, "none" );
 
     if (!dladdr( init_paths, &info ) || !(ntdll_dir = realpath_dirname( info.dli_fname )))
         fatal_error( "cannot get path to ntdll.so\n" );
@@ -1563,6 +1568,39 @@ static NTSTATUS open_builtin_pe_file( const char *name, OBJECT_ATTRIBUTES *attr,
     return status;
 }
 
+static BOOL is_nexus_save_sdk( const UNICODE_STRING *name )
+{
+    static const WCHAR basename[] = {'x','g','a','m','e','r','u','n','t','i','m','e','.','d','l','l',0};
+    const unsigned int end = name->Length / sizeof(WCHAR);
+    unsigned int start = end;
+
+    while (start && name->Buffer[start - 1] != '\\' && name->Buffer[start - 1] != '/') start--;
+    return end - start == ARRAY_SIZE(basename) - 1 &&
+           !wcsnicmp( name->Buffer + start, basename, end - start );
+}
+
+/* An opt-out must use the SDK that ships with this Wine instance. Do not
+ * consult DLL overrides or WINEDLLPATH, and do not fall back to the image
+ * already found in the prefix or next to the executable. */
+static NTSTATUS load_nexus_save_sdk( UNICODE_STRING *nt_name, USHORT machine, USHORT load_machine,
+                                    SECTION_IMAGE_INFORMATION *info, void **module, SIZE_T *size,
+                                    ULONG_PTR limit_low, ULONG_PTR limit_high )
+{
+    OBJECT_ATTRIBUTES attr;
+    const char *arch = get_pe_dir( machine );
+    char *file;
+    NTSTATUS status;
+
+    if (!dll_dir || !*arch) return STATUS_DLL_NOT_FOUND;
+    if (asprintf( &file, "%s%s/xgameruntime.dll", dll_dir, arch ) < 0) return STATUS_NO_MEMORY;
+    InitializeObjectAttributes( &attr, nt_name, OBJ_CASE_INSENSITIVE, 0, NULL );
+    status = open_builtin_pe_file( file, &attr, module, size, info, limit_low, limit_high,
+                                   load_machine, FALSE, 0 );
+    free( file );
+    if (!NT_SUCCESS(status)) ERR( "Nexus cloud-save opt-out: packaged XGameRuntime required, status %#x\n", status );
+    return status;
+}
+
 
 /***********************************************************************
  *           find_builtin_dll
@@ -1704,8 +1742,12 @@ NTSTATUS load_builtin( const struct pe_image_info *image_info, UNICODE_STRING *n
 {
     NTSTATUS status;
     USHORT search_machine = image_info->machine;
-    enum loadorder loadorder = get_load_order( nt_name );
+    enum loadorder loadorder;
 
+    if (nexus_lock_save_sdk && is_nexus_save_sdk( nt_name ))
+        return load_nexus_save_sdk( nt_name, search_machine, machine, info, module, size, limit_low, limit_high );
+
+    loadorder = get_load_order( nt_name );
     if (loadorder == LO_DISABLED) return STATUS_DLL_NOT_FOUND;
 
     if (image_info->wine_builtin)
