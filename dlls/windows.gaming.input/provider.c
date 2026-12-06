@@ -168,11 +168,13 @@ static BOOL steam_input_get_vid_pid( UINT slot, UINT16 *vid, UINT16 *pid )
 static HRESULT WINAPI wine_provider_get_NonRoamableId( IWineGameControllerProvider *iface, HSTRING *value )
 {
     struct provider *impl = impl_from_IWineGameControllerProvider( iface );
+    const WCHAR *separator, *instance;
     WCHAR buffer[1024];
     UINT16 vid, pid;
     HRESULT hr;
+    int len;
 
-    FIXME( "iface %p, value %p stub!\n", iface, value );
+    TRACE( "iface %p, value %p\n", iface, value );
 
     if (FAILED(hr = IGameControllerProvider_get_HardwareVendorId( &impl->IGameControllerProvider_iface, &vid ))) return hr;
     if (FAILED(hr = IGameControllerProvider_get_HardwareProductId( &impl->IGameControllerProvider_iface, &pid ))) return hr;
@@ -197,7 +199,18 @@ static HRESULT WINAPI wine_provider_get_NonRoamableId( IWineGameControllerProvid
         return WindowsCreateString( buffer, len, value );
     }
 
-    return E_NOTIMPL;
+    /* Physical XInput identity, adapted from volcmen's provider helper.
+     * Leave generic HID devices and the Steam Input protocol unchanged. */
+    if (wcsnicmp( impl->device_path, L"\\\\?\\HID#", 8 )) return E_NOTIMPL;
+    separator = wcschr( impl->device_path + 8, '#' );
+    if (!separator || separator - (impl->device_path + 8) < 6 || !separator[1] ||
+        wcsnicmp( separator - 6, L"&XI_", 4 ) || separator[-2] < '0' || separator[-2] > '9' ||
+        separator[-1] < '0' || separator[-1] > '9' || separator[1] == '#') return E_NOTIMPL;
+
+    instance = separator + 1;
+    len = swprintf( buffer, ARRAY_SIZE(buffer), L"{wgi/nrid/:wine-%04X&%04X&%ls}", vid, pid, instance );
+    if (len < 0 || len >= ARRAY_SIZE(buffer)) return E_BOUNDS;
+    return WindowsCreateString( buffer, len, value );
 }
 
 static HRESULT WINAPI wine_provider_get_DisplayName( IWineGameControllerProvider *iface, HSTRING *value )
