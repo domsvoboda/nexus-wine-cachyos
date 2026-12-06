@@ -3574,12 +3574,18 @@ static void test_CM_Get_DevNode_Property(void)
     todo_wine ok_u4( type, ==, DEVPROP_TYPE_GUID );
     todo_wine ok_u4( len, ==, 0x10 );
 
+    len = 0;
+    ret = CM_Get_DevNode_PropertyW( node, &DEVPKEY_Device_InstanceId, &type, NULL, &len, 0 );
+    ok_x4( ret, ==, CR_BUFFER_SMALL );
+    ok_u4( len, ==, size );
     type = 0xdeadbeef;
     len = sizeof(buffer);
     ret = CM_Get_DevNode_PropertyW( node, &DEVPKEY_Device_InstanceId, &type, (BYTE *)buffer, &len, 0 );
     ok_x4( ret, ==, CR_SUCCESS );
     ok_u4( type, ==, DEVPROP_TYPE_STRING );
-    ok_u4( len, >, 1 );
+    ok_u4( len, ==, size );
+    if (ret == CR_SUCCESS) ok( !wcsicmp( buffer, instance_id ), "Got %s, expected %s\n",
+                                debugstr_w( buffer ), debugstr_w( instance_id ) );
 
     len = sizeof(buffer);
     ret = CM_Get_DevNode_PropertyW( node, &DEVPKEY_Device_EjectionRelations, &type, (BYTE *)buffer, &len, 0 );
