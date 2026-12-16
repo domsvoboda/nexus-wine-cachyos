@@ -1977,6 +1977,7 @@ static NTSTATUS pulse_start(void *args)
 {
     struct start_params *params = args;
     struct pulse_stream *stream = handle_get_stream(params->stream);
+    static const WCHAR name[] = {'a','u','d','i','o','_','c','l','i','e','n','t','_','t','i','m','e','r',0};
     int success;
 
     params->result = S_OK;
@@ -2888,6 +2889,8 @@ const unixlib_entry_t __wine_unix_call_funcs[] =
     pulse_not_implemented,
     pulse_not_implemented,
     pulse_not_implemented,
+    pulse_not_implemented,
+    pulse_not_implemented,
 };
 
 C_ASSERT(ARRAYSIZE(__wine_unix_call_funcs) == funcs_count);
@@ -3365,6 +3368,8 @@ const unixlib_entry_t __wine_unix_call_wow64_funcs[] =
     pulse_is_started,
     pulse_wow64_get_prop_value,
     pulse_midi_get_driver,
+    pulse_not_implemented,
+    pulse_not_implemented,
     pulse_not_implemented,
     pulse_not_implemented,
     pulse_not_implemented,

@@ -8,7 +8,7 @@ import {assertRuntimeGitlink} from './source-graph.mjs';
 const root=path.resolve(path.dirname(fileURLToPath(import.meta.url)),'..');
 const lock=JSON.parse(fs.readFileSync(path.join(root,'nexus/source.lock.json'),'utf8'));
 const git=args=>execFileSync('git',args,{cwd:root,encoding:'utf8'}).trim();
-if(lock.base!=='4c5e47d409a8012da3c678f09650acef4a7a27a1'||!/^[a-f0-9]{40}$/.test(lock.xgameruntime))throw Error('Unpinned Wine/runtime source');
+if(lock.base!=='9e1b158b072aa45e46e316b60cfac44dedeaed3b'||lock.cachyosWine!=='2f5e30a7f25bdfebfff2f224f9aec2787f1b559e'||!/^[a-f0-9]{40}$/.test(lock.xgameruntime))throw Error('Unpinned Wine/runtime source');
 const link=git(['ls-files','--stage','--','dlls/xgameruntime']);
 assertRuntimeGitlink(link,lock.xgameruntime);
 if(git(['config','-f','.gitmodules','--get','submodule.dlls/xgameruntime.url'])!=='https://github.com/domsvoboda/nexus-xgameruntime.git')throw Error('Wrong C++ runtime fork');

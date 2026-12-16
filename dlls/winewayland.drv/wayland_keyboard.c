@@ -553,9 +553,14 @@ static void add_xkb_layout(const char *xkb_layout, struct xkb_keymap *xkb_keymap
         char name[256];
 
         if (!xkb_keymap_key_get_syms_by_level(xkb_keymap, keyc, xkb_group, 0, &keysym)) continue;
+        /* kbdus_tables defines names only for keys that aren't graphic.
+         * Therefore, we can fall back to vk_to_wchars8 for these keys. */
+        len = (scan & 0x300) ? 0 : xkb_keysym_to_utf8(*keysym, name, sizeof(name)) - 1;
+        if (len == 1 && isgraph(*name)) continue;
         len = xkb_keysym_get_name(*keysym, name, sizeof(name));
 
-        if (!(scan & 0xff) || !len) continue;
+        /* we cannot differentiate between 0x1zz and 0x2zz in GetKeyNamesText */
+        if (!(scan & 0xff) || !len || scan > 0x200) continue;
         if (!(scan & 0x300)) entry = names_entry++;
         else entry = names_ext_entry++;
 
@@ -933,20 +938,6 @@ static void keyboard_handle_enter(void *private, struct wl_keyboard *wl_keyboard
     wayland_refresh_activation_token(hwnd);
 }
 
-static BOOL wayland_disable_focus_loss(void)
-{
-    static int disabled = -1;
-
-    if (disabled == -1)
-    {
-        const char *env = getenv("WAYLANDDRV_FOCUS_LOSS");
-        if ((disabled = env && !atoi(env)))
-            FIXME("Focus loss explicitly disabled!\n");
-    }
-
-    return disabled;
-}
-
 static void keyboard_handle_leave(void *private, struct wl_keyboard *wl_keyboard,
                                   uint32_t serial, struct wl_surface *wl_surface)
 {
@@ -978,8 +969,7 @@ static void keyboard_handle_leave(void *private, struct wl_keyboard *wl_keyboard
 
         if (hwnd != NtUserGetForegroundWindow()) return;
 
-        if (!wayland_disable_focus_loss())
-            NtUserPostMessage(hwnd, WM_WINE_WINDOW_STATE_CHANGED, 0, 0);
+        NtUserPostMessage(hwnd, WM_WINE_WINDOW_STATE_CHANGED, 0, 0);
     }
 }
 
