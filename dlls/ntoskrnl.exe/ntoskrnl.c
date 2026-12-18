@@ -3587,7 +3587,7 @@ PEPROCESS WINAPI PsGetCurrentThreadProcess(void)
 }
 
 /***********************************************************************
- *           PsGetCurrentThreadProcess   (NTOSKRNL.EXE.@)
+ *           PsGetCurrentThreadProcessId   (NTOSKRNL.EXE.@)
  */
 HANDLE WINAPI PsGetCurrentThreadProcessId(void)
 {
@@ -5258,12 +5258,6 @@ NTSTATUS WINAPI EtwUnregister(REGHANDLE handle)
     return STATUS_SUCCESS;
 }
 
-BOOL WINAPI VslGetSecurePciEnabled(void)
-{
-    FIXME("stub!\n");
-    return TRUE;
-}
-
 /***********************************************************************
  *           IoThreadToProcess / PsGetThreadProcess   (NTOSKRNL.EXE.@)
  */
@@ -5271,6 +5265,13 @@ PEPROCESS WINAPI IoThreadToProcess(PETHREAD thread)
 {
     TRACE("thread %p\n", thread);
     return thread->kthread.process;
+}
+
+
+BOOL WINAPI VslGetSecurePciEnabled(void)
+{
+    FIXME("stub!\n");
+    return TRUE;
 }
 
 /*****************************************************

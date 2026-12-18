@@ -157,12 +157,15 @@ static void wayland_gl_frame_done(void *data, struct wl_callback *wl_callback, u
     struct client_surface *client = data;
     struct wayland_client_surface *surface = impl_from_client_surface(client);
 
-    if (surface->wl_callback != wl_callback) return;
+    if (surface->wl_callback != wl_callback) goto done;
 
     TRACE("hwnd=%p\n", client->hwnd);
 
     surface->wl_callback = NULL;
     if (surface->throttle) NtSetEvent(surface->throttle, NULL);
+
+done:
+    wl_callback_destroy(wl_callback);
 }
 
 static const struct wl_callback_listener gl_throttle_listener =

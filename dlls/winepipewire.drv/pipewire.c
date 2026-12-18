@@ -49,6 +49,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <pthread.h>
+#include <signal.h>
 #include <time.h>
 #include <dlfcn.h>
 #include <elf.h>
@@ -78,6 +79,7 @@
 #include "mmdeviceapi.h"
 #include "initguid.h"
 #include "audioclient.h"
+#include "audiopolicy.h"
 #include "devpkey.h"
 DEFINE_GUID(GUID_NULL,0,0,0,0,0,0,0,0,0,0,0);
 
@@ -170,8 +172,10 @@ struct pipewire_stream
     UINT32 rate_connected; /* negotiated stream rate; SPA_PROP_rate is absolute vs this */
     char last_error[128]; /* set on ERROR callback; emitted once from Wine path */
     BOOL pending_error;
+    UINT32 disconnect;    /* atomic, set once: 1 + AudioSessionDisconnectReason */
 
     DWORD flags;
+    AUDIO_STREAM_CATEGORY category;
     AUDCLNT_SHAREMODE share;
     HANDLE event;
     float vol[PW_CHANNELS_MAX];
@@ -262,6 +266,7 @@ struct pw_phys_device
     UINT16 vendor_id, product_id;
     UINT index;
     GUID container_id;
+    UINT16 usb_vid, usb_pid;
     char pw_name[];
 };
 
@@ -284,9 +289,12 @@ static struct pw_core *pw_core_global;
 static struct spa_hook core_listener;
 static BOOL core_listener_added;
 static BOOL core_dead;
+static BOOL core_error;
 static int core_last_res;
 static char core_last_message[128];
 static BOOL core_error_logged;
+static int core_sync_seq;
+static BOOL core_synced;
 
 static struct list g_streams = LIST_INIT(g_streams); /* loop-lock protected */
 
@@ -364,6 +372,27 @@ static char *app_name_from_wstr(const WCHAR *appname)
         if (*w > ' ')
             return wstr_to_str(appname);
     return NULL;
+}
+
+/* Alerts would be Notification, which WirePlumber restores from one volume and
+ * mute shared by every Notification stream of every application. */
+static const char *media_role_from_category(AUDIO_STREAM_CATEGORY category)
+{
+    switch (category)
+    {
+    case AudioCategory_Communications:
+    case AudioCategory_GameChat:
+        return "Communication";
+    case AudioCategory_GameEffects:
+    case AudioCategory_GameMedia:
+        return "Game";
+    case AudioCategory_Movie:
+        return "Movie";
+    case AudioCategory_Media:
+        return "Music";
+    default:
+        return NULL;
+    }
 }
 
 static WCHAR *utf8_to_wstr(const char *s)
@@ -667,6 +696,17 @@ static UINT get_channel_mask(unsigned int channels)
     return 0;
 }
 
+static UINT popcount(UINT val)
+{
+#ifdef HAVE___BUILTIN_POPCOUNT
+    return __builtin_popcount(val);
+#else
+    val -= val >> 1 & 0x55555555;
+    val = (val & 0x33333333) + (val >> 2 & 0x33333333);
+    return ((val + (val >> 4)) & 0x0f0f0f0f) * 0x01010101 >> 24;
+#endif
+}
+
 /* find the nearest Windows-reportable channel configuration that is a
  * superset of the given speakers (transplant of pulse convert_channel_map) */
 static void convert_channel_map(uint32_t channels, UINT mask, WAVEFORMATEXTENSIBLE *fmt)
@@ -717,6 +757,15 @@ static void convert_channel_map(uint32_t channels, UINT mask, WAVEFORMATEXTENSIB
     {
         fmt->Format.nChannels = 8;
         fmt->dwChannelMask = KSAUDIO_SPEAKER_7POINT1_SURROUND;
+        return;
+    }
+    /* A channel with no WASAPI speaker position (AUX on pro-audio profiles) cannot be
+     * described, so such a format is refused at Initialize.  The session manager links
+     * FL and FR to the sink's first two channels. */
+    if (popcount(mask) != channels)
+    {
+        fmt->Format.nChannels = 2;
+        fmt->dwChannelMask = KSAUDIO_SPEAKER_STEREO;
         return;
     }
     fmt->Format.nChannels = channels;
@@ -900,12 +949,40 @@ static NTSTATUS pipewire_process_detach(void *args)
     return STATUS_SUCCESS;
 }
 
+static void disconnect_bump(void);
+
+/* PipeWire loop thread or loop lock held: atomics and a broadcast only. */
+static void stream_mark_disconnected(struct pipewire_stream *stream,
+                                     AudioSessionDisconnectReason reason)
+{
+    UINT32 none = 0;
+
+    if (__atomic_compare_exchange_n(&stream->disconnect, &none, reason + 1, FALSE,
+                                    __ATOMIC_RELEASE, __ATOMIC_RELAXED))
+        disconnect_bump();
+}
+
+/* PipeWire loop thread or loop lock held. */
+static void streams_mark_disconnected(AudioSessionDisconnectReason reason)
+{
+    struct pipewire_stream *stream;
+
+    LIST_FOR_EACH_ENTRY(stream, &g_streams, struct pipewire_stream, entry)
+        stream_mark_disconnected(stream, reason);
+}
+
 static void on_core_error(void *data, uint32_t id, int seq, int res, const char *message)
 {
     /* Runs on the PipeWire loop thread: pw API only, no ntdll/Wine calls. */
     if (id == PW_ID_CORE)
     {
-        core_dead = TRUE;
+        if (res == -EPIPE)
+        {
+            core_dead = TRUE;
+            streams_mark_disconnected(DisconnectReasonServerShutdown);
+        }
+        else
+            core_error = TRUE;
         core_last_res = res;
         copy_cstr(core_last_message, sizeof(core_last_message), message);
         core_error_logged = FALSE;
@@ -914,10 +991,40 @@ static void on_core_error(void *data, uint32_t id, int seq, int res, const char 
     }
 }
 
+static void on_core_done(void *data, uint32_t id, int seq)
+{
+    if (id == PW_ID_CORE && seq == core_sync_seq)
+    {
+        core_synced = TRUE;
+        pw_thread_loop_signal(pw_loop_global, false);
+    }
+}
+
 static const struct pw_core_events core_events = {
     PW_VERSION_CORE_EVENTS,
+    .done = on_core_done,
     .error = on_core_error,
 };
+
+/* Called with the loop lock held.  The server also reports errors on the core
+ * for single messages over a live connection, such as "unknown resource" when
+ * a stream is released after the session manager destroyed its node.  Only a
+ * connection that stops answering is dead. */
+static BOOL core_answers(void)
+{
+    int seq = pw_core_sync(pw_core_global, PW_ID_CORE, core_sync_seq);
+
+    if (seq < 0)
+        return FALSE;
+    core_sync_seq = seq;
+    core_synced = FALSE;
+    while (!core_synced && !core_dead)
+    {
+        if (pw_thread_loop_timed_wait(pw_loop_global, 2))
+            return FALSE;
+    }
+    return core_synced;
+}
 
 /* Called with the loop lock held. */
 static HRESULT pipewire_connect(const WCHAR *appname)
@@ -925,6 +1032,19 @@ static HRESULT pipewire_connect(const WCHAR *appname)
     struct pw_properties *props = NULL;
     char *app;
 
+    if (pw_core_global && core_error && !core_dead)
+    {
+        if (core_answers())
+        {
+            WARN("core error (res %d: %s), connection still up.\n",
+                 core_last_res, debugstr_a(core_last_message[0] ? core_last_message : NULL));
+            core_error = FALSE;
+            core_last_res = 0;
+            core_last_message[0] = '\0';
+        }
+        else
+            core_dead = TRUE;
+    }
     if (pw_core_global && !core_dead)
         return S_OK;
 
@@ -949,6 +1069,7 @@ static HRESULT pipewire_connect(const WCHAR *appname)
             }
             LIST_FOR_EACH_ENTRY(stream, &g_streams, struct pipewire_stream, entry)
             {
+                stream_mark_disconnected(stream, DisconnectReasonServerShutdown);
                 if (!stream->pw)
                     continue;
                 spa_hook_remove(&stream->stream_listener);
@@ -974,6 +1095,7 @@ static HRESULT pipewire_connect(const WCHAR *appname)
         pw_core_global = NULL;
     }
     core_dead = FALSE;
+    core_error = FALSE;
     core_last_res = 0;
     core_last_message[0] = '\0';
     core_error_logged = FALSE;
@@ -986,7 +1108,7 @@ static HRESULT pipewire_connect(const WCHAR *appname)
     if (!(pw_core_global = pw_context_connect(pw_ctx, props, 0)))
     {
         WARN("pw_context_connect failed\n");
-        return AUDCLNT_E_ENDPOINT_CREATE_FAILED;
+        return AUDCLNT_E_SERVICE_NOT_RUNNING;
     }
     pw_core_add_listener(pw_core_global, &core_listener, &core_events, NULL);
     core_listener_added = TRUE;
@@ -995,6 +1117,13 @@ static HRESULT pipewire_connect(const WCHAR *appname)
 
 static NTSTATUS pipewire_main_loop_start(void *args)
 {
+    sigset_t sigset, old;
+
+    /* A thread terminated inside dlopen() keeps the loader lock and exit() never returns. */
+    sigemptyset(&sigset);
+    sigaddset(&sigset, SIGQUIT);
+    pthread_sigmask(SIG_BLOCK, &sigset, &old);
+
     pthread_mutex_lock(&pw_init_mutex);
     if (pw_loop_global)
         goto out;
@@ -1023,7 +1152,213 @@ static NTSTATUS pipewire_main_loop_start(void *args)
 
 out:
     pthread_mutex_unlock(&pw_init_mutex);
+    pthread_sigmask(SIG_SETMASK, &old, NULL);
     return STATUS_SUCCESS;
+}
+
+/* Endpoint watcher.  The callbacks run on the pw_loop_global thread with the
+ * loop lock held: libc, spa and pw only, never ntdll/Wine (no TRACE), and no
+ * mutex, so a suspended waiter can never stall the loop that streams share.
+ * They publish through atomics and a broadcast.  A wakeup lost between the
+ * waiter's check and its wait costs one WATCH_SLICE_NS slice. */
+#define WATCH_MAX_NODES 256
+#define WATCH_QUIET_NS  (100 * 1000000ull)
+#define WATCH_CAP_NS    (2000 * 1000000ull)
+#define WATCH_SLICE_NS  (1000 * 1000000ull)
+
+static pthread_mutex_t watch_mutex = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t watch_cond;
+static pthread_once_t watch_cond_once = PTHREAD_ONCE_INIT;
+static UINT64 watch_generation;     /* atomic */
+static UINT64 watch_last_event_ns;  /* atomic */
+static int watch_quit;              /* atomic */
+static int watch_dead;              /* atomic */
+static int watch_cond_ready;        /* atomic */
+static UINT64 disconnect_generation; /* atomic */
+
+/* Loop lock protected. */
+static struct pw_core *watch_core;
+static struct pw_registry *watch_registry;
+static struct spa_hook watch_core_listener, watch_registry_listener;
+static uint32_t watch_node_ids[WATCH_MAX_NODES];
+static unsigned int watch_node_count;
+static BOOL watch_overflow, watch_ready;
+static int watch_sync_seq;
+static struct pw_metadata *watch_meta;
+static struct spa_hook watch_meta_listener;
+static uint32_t watch_meta_id = SPA_ID_INVALID;
+
+static UINT64 monotonic_ns(void)
+{
+    struct timespec ts;
+
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (UINT64)ts.tv_sec * 1000000000 + ts.tv_nsec;
+}
+
+static void watch_bump(void)
+{
+    __atomic_store_n(&watch_last_event_ns, monotonic_ns(), __ATOMIC_RELEASE);
+    __atomic_add_fetch(&watch_generation, 1, __ATOMIC_RELEASE);
+    pthread_cond_broadcast(&watch_cond);
+}
+
+/* The loop thread may get here before watch_start has initialized the cond;
+ * nobody can be waiting on it then. */
+static void disconnect_bump(void)
+{
+    __atomic_add_fetch(&disconnect_generation, 1, __ATOMIC_RELEASE);
+    if (__atomic_load_n(&watch_cond_ready, __ATOMIC_ACQUIRE))
+        pthread_cond_broadcast(&watch_cond);
+}
+
+static int on_watch_meta_property(void *data, uint32_t subject, const char *key,
+                                  const char *type, const char *value)
+{
+    if (subject != PW_ID_CORE || !watch_ready)
+        return 0;
+    if (!key || !strcmp(key, "default.audio.sink") || !strcmp(key, "default.audio.source"))
+        watch_bump();
+    return 0;
+}
+
+static const struct pw_metadata_events watch_meta_events = {
+    PW_VERSION_METADATA_EVENTS,
+    .property = on_watch_meta_property,
+};
+
+static void watch_meta_release(void)
+{
+    if (!watch_meta)
+        return;
+    spa_hook_remove(&watch_meta_listener);
+    pw_proxy_destroy((struct pw_proxy *)watch_meta);
+    watch_meta = NULL;
+    watch_meta_id = SPA_ID_INVALID;
+}
+
+static void watch_meta_bind(uint32_t id)
+{
+    if (!(watch_meta = pw_registry_bind(watch_registry, id, PW_TYPE_INTERFACE_Metadata,
+                                        PW_VERSION_METADATA, 0)))
+        return;
+    watch_meta_id = id;
+    pw_metadata_add_listener(watch_meta, &watch_meta_listener, &watch_meta_events, NULL);
+}
+
+static void on_watch_global(void *data, uint32_t id, uint32_t permissions, const char *type,
+                            uint32_t version, const struct spa_dict *props)
+{
+    const char *media_class;
+
+    if (!type || !props)
+        return;
+    if (!strcmp(type, PW_TYPE_INTERFACE_Metadata))
+    {
+        const char *name = spa_dict_lookup(props, PW_KEY_METADATA_NAME);
+
+        if (!watch_meta && name && !strcmp(name, "default"))
+            watch_meta_bind(id);
+        return;
+    }
+    if (strcmp(type, PW_TYPE_INTERFACE_Node))
+        return;
+    if (!(media_class = spa_dict_lookup(props, PW_KEY_MEDIA_CLASS)))
+        return;
+    if (strcmp(media_class, "Audio/Sink") && strcmp(media_class, "Audio/Source"))
+        return;
+    if (watch_node_count < WATCH_MAX_NODES)
+        watch_node_ids[watch_node_count++] = id;
+    else
+        watch_overflow = TRUE;
+    if (watch_ready)
+        watch_bump();
+}
+
+static void on_watch_global_remove(void *data, uint32_t id)
+{
+    unsigned int i;
+
+    if (id == watch_meta_id)
+    {
+        watch_meta_release();
+        return;
+    }
+
+    for (i = 0; i < watch_node_count; i++)
+        if (watch_node_ids[i] == id)
+            break;
+    if (i < watch_node_count)
+        watch_node_ids[i] = watch_node_ids[--watch_node_count];
+    else if (!watch_overflow)
+        return;
+    if (watch_ready)
+        watch_bump();
+}
+
+static const struct pw_registry_events watch_registry_events = {
+    PW_VERSION_REGISTRY_EVENTS,
+    .global = on_watch_global,
+    .global_remove = on_watch_global_remove,
+};
+
+/* The first done ends the initial burst.  It also counts as a change, so the
+ * first wait after a (re)start refreshes a cache that may predate it. */
+static void on_watch_core_done(void *data, uint32_t id, int seq)
+{
+    if (id != PW_ID_CORE || seq != watch_sync_seq || watch_ready)
+        return;
+    watch_ready = TRUE;
+    watch_bump();
+}
+
+static void on_watch_core_error(void *data, uint32_t id, int seq, int res, const char *message)
+{
+    if (id != PW_ID_CORE)
+        return;
+    /* The daemon is gone: the stream core may report it later in this loop pass. */
+    if (res == -EPIPE)
+        streams_mark_disconnected(DisconnectReasonServerShutdown);
+    __atomic_store_n(&watch_dead, TRUE, __ATOMIC_RELEASE);
+    pthread_cond_broadcast(&watch_cond);
+}
+
+static const struct pw_core_events watch_core_events = {
+    PW_VERSION_CORE_EVENTS,
+    .done = on_watch_core_done,
+    .error = on_watch_core_error,
+};
+
+/* Called with the loop lock held. */
+static void watch_teardown(void)
+{
+    watch_meta_release();
+    if (watch_registry)
+    {
+        spa_hook_remove(&watch_registry_listener);
+        pw_proxy_destroy((struct pw_proxy *)watch_registry);
+        watch_registry = NULL;
+    }
+    if (watch_core)
+    {
+        spa_hook_remove(&watch_core_listener);
+        pw_core_disconnect(watch_core);
+        watch_core = NULL;
+    }
+    watch_node_count = 0;
+    watch_overflow = watch_ready = FALSE;
+    __atomic_store_n(&watch_dead, FALSE, __ATOMIC_RELEASE);
+}
+
+static void watch_cond_init(void)
+{
+    pthread_condattr_t attr;
+
+    pthread_condattr_init(&attr);
+    pthread_condattr_setclock(&attr, CLOCK_MONOTONIC);
+    pthread_cond_init(&watch_cond, &attr);
+    pthread_condattr_destroy(&attr);
+    __atomic_store_n(&watch_cond_ready, TRUE, __ATOMIC_RELEASE);
 }
 
 static NTSTATUS pipewire_main_loop_stop(void *args)
@@ -1032,6 +1367,10 @@ static NTSTATUS pipewire_main_loop_stop(void *args)
     if (pw_loop_global)
     {
         pw_thread_loop_lock(pw_loop_global);
+        watch_teardown();
+        __atomic_store_n(&watch_quit, TRUE, __ATOMIC_RELEASE);
+        pthread_once(&watch_cond_once, watch_cond_init);
+        pthread_cond_broadcast(&watch_cond);
         if (pw_core_global)
         {
             if (core_listener_added)
@@ -1063,6 +1402,23 @@ static NTSTATUS pipewire_main_loop_stop(void *args)
  * pw only, never ntdll/Wine (no TRACE).  Strings stay UTF-8 until the
  * unix-call thread converts them. */
 
+enum probe_form
+{
+    PROBE_FORM_NONE = 0,
+    PROBE_FORM_HEADPHONE,
+    PROBE_FORM_HEADSET,
+    PROBE_FORM_HANDSET,
+};
+
+enum probe_profile
+{
+    PROBE_PROFILE_OTHER = 0,
+    PROBE_PROFILE_BT_HEADSET,  /* HSP/HFP */
+    PROBE_PROFILE_BT_OTHER,
+    PROBE_PROFILE_HDMI,
+    PROBE_PROFILE_IEC958,
+};
+
 struct probe_node
 {
     struct list entry;
@@ -1078,6 +1434,8 @@ struct probe_node
     int have_format;
     uint32_t device_id;    /* parent device.id, or SPA_ID_INVALID */
     enum pw_device_bus bus;
+    enum probe_form form;
+    enum probe_profile profile;
 };
 
 /* Vendor/product ids live on the Device object, not the node.  Registry
@@ -1088,6 +1446,7 @@ struct probe_device
     struct list entry;
     uint32_t id;
     enum pw_device_bus bus;
+    enum probe_form form;
     UINT16 vendor_id, product_id;
     char *sysfs_path;
     struct pw_device *proxy;
@@ -1148,8 +1507,49 @@ static void on_probe_node_param(void *data, int seq, uint32_t id, uint32_t index
     }
 }
 
+static enum probe_form parse_form_factor(const char *form)
+{
+    if (!form)
+        return PROBE_FORM_NONE;
+    if (!strcmp(form, "headphone"))
+        return PROBE_FORM_HEADPHONE;
+    if (!strcmp(form, "headset") || !strcmp(form, "hands-free"))
+        return PROBE_FORM_HEADSET;
+    if (!strcmp(form, "handset"))
+        return PROBE_FORM_HANDSET;
+    return PROBE_FORM_NONE;
+}
+
+static enum probe_profile parse_profile(const struct spa_dict *props)
+{
+    const char *bt = spa_dict_lookup(props, "api.bluez5.profile");
+    const char *profile = spa_dict_lookup(props, "device.profile.name");
+
+    if (bt && !strcmp(bt, "headset-head-unit"))
+        return PROBE_PROFILE_BT_HEADSET;
+    if (bt)
+        return PROBE_PROFILE_BT_OTHER;
+    if (profile && !strncmp(profile, "hdmi-", 5))
+        return PROBE_PROFILE_HDMI;
+    if (profile && !strncmp(profile, "iec958-", 7))
+        return PROBE_PROFILE_IEC958;
+    return PROBE_PROFILE_OTHER;
+}
+
+/* Registry globals carry neither the profile nor the form factor. */
+static void on_probe_node_info(void *data, const struct pw_node_info *info)
+{
+    struct probe_node *pn = data;
+
+    if (!info || !info->props)
+        return;
+    pn->form = parse_form_factor(spa_dict_lookup(info->props, PW_KEY_DEVICE_FORM_FACTOR));
+    pn->profile = parse_profile(info->props);
+}
+
 static const struct pw_node_events probe_node_events = {
     PW_VERSION_NODE_EVENTS,
+    .info = on_probe_node_info,
     .param = on_probe_node_param,
 };
 
@@ -1267,6 +1667,7 @@ static void on_probe_device_info(void *data, const struct pw_device_info *info)
     /* strdup is libc and legal here.  info repeats, so keep the first path. */
     if (!pd->sysfs_path && (sysfs_path = spa_dict_lookup(info->props, PW_KEY_DEVICE_SYSFS_PATH)))
         pd->sysfs_path = strdup(sysfs_path);
+    pd->form = parse_form_factor(spa_dict_lookup(info->props, PW_KEY_DEVICE_FORM_FACTOR));
 }
 
 static const struct pw_device_events probe_device_events = {
@@ -1530,6 +1931,7 @@ static void add_default_device(struct list *list, EndpointFormFactor form, const
     {
         def->fmt = def_src->fmt;
         def->channel_mask = def_src->channel_mask;
+        def->form = def_src->form;
     }
     else
     {
@@ -1561,7 +1963,8 @@ static void create_usb_dev_container_id(uint64_t usec_init, uint16_t vid, uint16
     memcpy(out->Data4, &usec_init, sizeof(out->Data4));
 }
 
-static GUID get_container_id(const char *sysfs_path)
+/* Must match get_container_id_for_usb_udev_device in winebus.sys bus_udev.c. */
+static GUID get_container_id(const char *sysfs_path, UINT16 *usb_vid, UINT16 *usb_pid)
 {
     struct udev_device *audio_dev, *usb_dev;
     struct udev *udev = udev_new();
@@ -1602,6 +2005,8 @@ static GUID get_container_id(const char *sysfs_path)
     if ((tmp = udev_device_get_property_value(usb_dev, "DEVNUM")))
         dev_num = strtol(tmp, NULL, 10);
 
+    *usb_vid = vid;
+    *usb_pid = pid;
     create_usb_dev_container_id(init_time, vid, pid, bus_num, dev_num, &tmp_guid);
 
 exit:
@@ -1614,7 +2019,7 @@ exit:
     return tmp_guid;
 }
 #else
-static GUID get_container_id(const char *sysfs_path)
+static GUID get_container_id(const char *sysfs_path, UINT16 *usb_vid, UINT16 *usb_pid)
 {
     FIXME("No udev, can't get device data.\n");
     return GUID_NULL;
@@ -1663,15 +2068,46 @@ static void fill_device_path_info(struct pw_phys_device *dev, struct probe *p,
     dev->product_id = pd ? pd->product_id : 0;
     dev->index = index;
     dev->container_id = make_container_id(dev->bus, dev->vendor_id, dev->product_id, pn->node_name);
+    dev->usb_vid = dev->usb_pid = 0;
     /* winebus.sys derives the same udev id, which correlates the endpoint with
      * its HID sibling.  GUID_NULL means no usb_device parent: keep the hash. */
     if (dev->bus == PW_BUS_USB && pd && pd->sysfs_path)
     {
-        GUID id = get_container_id(pd->sysfs_path);
+        GUID id = get_container_id(pd->sysfs_path, &dev->usb_vid, &dev->usb_pid);
 
         if (!IsEqualGUID(&id, &GUID_NULL))
             dev->container_id = id;
     }
+}
+
+static EndpointFormFactor endpoint_form(struct probe *p, const struct probe_node *pn)
+{
+    struct probe_device *pd = probe_find_device(p, pn->device_id);
+    enum probe_form form = pn->form ? pn->form : (pd ? pd->form : PROBE_FORM_NONE);
+    BOOL render = pn->flow == eRender;
+
+    if (pn->profile == PROBE_PROFILE_BT_HEADSET)
+        return Headset;
+    if (pn->profile == PROBE_PROFILE_HDMI && render)
+        return DigitalAudioDisplayDevice;
+    if (pn->profile == PROBE_PROFILE_IEC958)
+        return SPDIF;
+    switch (form)
+    {
+    case PROBE_FORM_HEADSET:
+        /* Outside HSP/HFP a Bluetooth headset's sink is its stereo endpoint, which
+         * Windows reports as headphones. */
+        return render && pn->profile == PROBE_PROFILE_BT_OTHER ? Headphones : Headset;
+    case PROBE_FORM_HEADPHONE:
+        if (render)
+            return Headphones;
+        break;
+    case PROBE_FORM_HANDSET:
+        return Handset;
+    case PROBE_FORM_NONE:
+        break;
+    }
+    return render ? Speakers : Microphone;
 }
 
 static void build_device_cache(struct probe *p)
@@ -1712,7 +2148,7 @@ static void build_device_cache(struct probe *p)
     LIST_FOR_EACH_ENTRY(pn, &p->nodes, struct probe_node, entry)
     {
         struct list *list = (pn->flow == eRender) ? &g_render_devices : &g_capture_devices;
-        EndpointFormFactor form = (pn->flow == eRender) ? Speakers : Microphone;
+        EndpointFormFactor form = endpoint_form(p, pn);
         uint32_t channels = pn->have_format ? pn->channels : 2;
         UINT mask = pn->have_format ? positions_to_mask(pn->position, pn->channels)
                                     : (SPEAKER_FRONT_LEFT | SPEAKER_FRONT_RIGHT);
@@ -1798,12 +2234,95 @@ static void probe_teardown(struct probe *p)
     }
 }
 
+/* FALSE when no probe connection could be made; p then holds nothing to free. */
+static BOOL run_probe(struct probe *p)
+{
+    memset(p, 0, sizeof(*p));
+    list_init(&p->nodes);
+    list_init(&p->devices);
+
+    if (!(p->loop = pw_thread_loop_new("winepipewire-probe", NULL)))
+    {
+        ERR("Failed to create PipeWire probe loop; SPA plugins may be missing "
+            "(set SPA_PLUGIN_DIR to the directory containing spa-0.2).\n");
+        return FALSE;
+    }
+    if (!(p->context = pw_context_new(pw_thread_loop_get_loop(p->loop), NULL, 0)))
+    {
+        ERR("Failed to create PipeWire probe context\n");
+        pw_thread_loop_destroy(p->loop);
+        return FALSE;
+    }
+
+    if (pw_thread_loop_start(p->loop) < 0)
+    {
+        ERR("Failed to start PipeWire probe loop\n");
+        pw_context_destroy(p->context);
+        pw_thread_loop_destroy(p->loop);
+        return FALSE;
+    }
+    pw_thread_loop_lock(p->loop);
+
+    if (!(p->core = pw_context_connect(p->context, NULL, 0)))
+    {
+        WARN("pw_context_connect failed during probe.\n");
+        pw_thread_loop_unlock(p->loop);
+        pw_thread_loop_stop(p->loop);
+        pw_context_destroy(p->context);
+        pw_thread_loop_destroy(p->loop);
+        return FALSE;
+    }
+
+    pw_core_add_listener(p->core, &p->core_listener, &probe_core_events, p);
+    p->registry = pw_core_get_registry(p->core, PW_VERSION_REGISTRY, 0);
+    if (p->registry)
+        pw_registry_add_listener(p->registry, &p->registry_listener, &probe_registry_events, p);
+
+    /* First round-trip: globals emitted, nodes/metadata bound, enum_params
+     * issued.  Second: the param events and metadata properties land. */
+    probe_roundtrip(p);
+    probe_roundtrip(p);
+
+    probe_teardown(p);
+    pw_thread_loop_unlock(p->loop);
+    pw_thread_loop_stop(p->loop);
+    pw_context_destroy(p->context);
+    pw_thread_loop_destroy(p->loop);
+
+    /* The cap is enforced on the probe thread, which cannot log. */
+    if (p->truncated)
+        WARN("More than %u audio globals in the graph; the rest were ignored.\n",
+             PROBE_MAX_GLOBALS);
+    if (p->timed_out)
+        WARN("PipeWire probe timed out; the device list may be incomplete.\n");
+    return TRUE;
+}
+
+static void free_probe(struct probe *p)
+{
+    struct probe_node *pn, *next;
+    struct probe_device *pd, *pdnext;
+
+    LIST_FOR_EACH_ENTRY_SAFE(pn, next, &p->nodes, struct probe_node, entry)
+    {
+        list_remove(&pn->entry);
+        free(pn->node_name);
+        free(pn->display);
+        free(pn->nick);
+        free(pn);
+    }
+    LIST_FOR_EACH_ENTRY_SAFE(pd, pdnext, &p->devices, struct probe_device, entry)
+    {
+        list_remove(&pd->entry);
+        free(pd->sysfs_path);
+        free(pd);
+    }
+}
+
 static NTSTATUS pipewire_test_connect(void *args)
 {
     struct test_connect_params *params = args;
     struct probe p;
-    struct probe_node *pn, *next;
-    struct probe_device *pd, *pdnext;
     BOOL failed;
 
     pthread_mutex_lock(&device_lists_mutex);
@@ -1815,64 +2334,8 @@ static NTSTATUS pipewire_test_connect(void *args)
 
     params->priority = Priority_Unavailable;
 
-    memset(&p, 0, sizeof(p));
-    list_init(&p.nodes);
-    list_init(&p.devices);
-
-    if (!(p.loop = pw_thread_loop_new("winepipewire-probe", NULL)))
-    {
-        ERR("Failed to create PipeWire probe loop; SPA plugins may be missing "
-            "(set SPA_PLUGIN_DIR to the directory containing spa-0.2).\n");
+    if (!run_probe(&p))
         return STATUS_SUCCESS;
-    }
-    if (!(p.context = pw_context_new(pw_thread_loop_get_loop(p.loop), NULL, 0)))
-    {
-        ERR("Failed to create PipeWire probe context\n");
-        pw_thread_loop_destroy(p.loop);
-        return STATUS_SUCCESS;
-    }
-
-    if (pw_thread_loop_start(p.loop) < 0)
-    {
-        ERR("Failed to start PipeWire probe loop\n");
-        pw_context_destroy(p.context);
-        pw_thread_loop_destroy(p.loop);
-        return STATUS_SUCCESS;
-    }
-    pw_thread_loop_lock(p.loop);
-
-    if (!(p.core = pw_context_connect(p.context, NULL, 0)))
-    {
-        WARN("pw_context_connect failed during probe.\n");
-        pw_thread_loop_unlock(p.loop);
-        pw_thread_loop_stop(p.loop);
-        pw_context_destroy(p.context);
-        pw_thread_loop_destroy(p.loop);
-        return STATUS_SUCCESS;
-    }
-
-    pw_core_add_listener(p.core, &p.core_listener, &probe_core_events, &p);
-    p.registry = pw_core_get_registry(p.core, PW_VERSION_REGISTRY, 0);
-    if (p.registry)
-        pw_registry_add_listener(p.registry, &p.registry_listener, &probe_registry_events, &p);
-
-    /* First round-trip: globals emitted, nodes/metadata bound, enum_params
-     * issued.  Second: the param events and metadata properties land. */
-    probe_roundtrip(&p);
-    probe_roundtrip(&p);
-
-    probe_teardown(&p);
-    pw_thread_loop_unlock(p.loop);
-    pw_thread_loop_stop(p.loop);
-    pw_context_destroy(p.context);
-    pw_thread_loop_destroy(p.loop);
-
-    /* The cap is enforced on the probe thread, which cannot log. */
-    if (p.truncated)
-        WARN("More than %u audio globals in the graph; the rest were ignored.\n",
-             PROBE_MAX_GLOBALS);
-    if (p.timed_out)
-        WARN("PipeWire probe timed out; the device list may be incomplete.\n");
 
     failed = p.core_error && list_empty(&p.nodes);
     if (failed)
@@ -1888,25 +2351,207 @@ static NTSTATUS pipewire_test_connect(void *args)
         pthread_mutex_unlock(&device_lists_mutex);
     }
 
-    LIST_FOR_EACH_ENTRY_SAFE(pn, next, &p.nodes, struct probe_node, entry)
-    {
-        list_remove(&pn->entry);
-        free(pn->node_name);
-        free(pn->display);
-        free(pn->nick);
-        free(pn);
-    }
-    LIST_FOR_EACH_ENTRY_SAFE(pd, pdnext, &p.devices, struct probe_device, entry)
-    {
-        list_remove(&pd->entry);
-        free(pd->sysfs_path);
-        free(pd);
-    }
+    free_probe(&p);
 
     if (failed)
         return STATUS_SUCCESS;
 
     params->priority = Priority_Preferred;
+    return STATUS_SUCCESS;
+}
+
+static BOOL watch_start(void)
+{
+    BOOL ret = FALSE;
+
+    pthread_once(&watch_cond_once, watch_cond_init);
+    pipewire_main_loop_start(NULL);
+    pthread_mutex_lock(&pw_init_mutex);
+    if (!pw_loop_global)
+        goto out;
+    __atomic_store_n(&watch_quit, FALSE, __ATOMIC_RELEASE);
+    pw_thread_loop_lock(pw_loop_global);
+    if (__atomic_load_n(&watch_dead, __ATOMIC_ACQUIRE))
+    {
+        WARN("endpoint watcher lost its connection, restarting.\n");
+        watch_teardown();
+    }
+    if (!watch_core)
+    {
+        if (!(watch_core = pw_context_connect(pw_ctx, NULL, 0)))
+            WARN("pw_context_connect failed for the endpoint watcher.\n");
+        else
+        {
+            pw_core_add_listener(watch_core, &watch_core_listener, &watch_core_events, NULL);
+            watch_registry = pw_core_get_registry(watch_core, PW_VERSION_REGISTRY, 0);
+            if (watch_registry)
+                pw_registry_add_listener(watch_registry, &watch_registry_listener,
+                                         &watch_registry_events, NULL);
+            watch_sync_seq = pw_core_sync(watch_core, PW_ID_CORE, 0);
+        }
+    }
+    ret = watch_registry != NULL;
+    pw_thread_loop_unlock(pw_loop_global);
+out:
+    pthread_mutex_unlock(&pw_init_mutex);
+    return ret;
+}
+
+/* Called with watch_mutex held. */
+static void watch_wait_until(UINT64 ns)
+{
+    struct timespec ts;
+
+    ts.tv_sec = ns / 1000000000;
+    ts.tv_nsec = ns % 1000000000;
+    pthread_cond_timedwait(&watch_cond, &watch_mutex, &ts);
+}
+
+/* A default cleared and set back to the same node is not a change, as on Windows. */
+static void update_reported_default(EDataFlow flow, const char *name, UINT32 *changed)
+{
+    static char reported[2][256];
+
+    if (!name[0])
+        return;
+    if (reported[flow][0] && strcmp(reported[flow], name))
+        *changed |= 1u << flow;
+    lstrcpynA(reported[flow], name, sizeof(reported[flow]));
+}
+
+/* Probe first, swap after: readers never see an empty list. */
+static BOOL refresh_device_cache(UINT32 *default_changed)
+{
+    struct probe p;
+
+    if (!run_probe(&p))
+        return FALSE;
+    if (p.core_error && list_empty(&p.nodes))
+    {
+        WARN("PipeWire core reported an error during the probe\n");
+        free_probe(&p);
+        return FALSE;
+    }
+    pthread_mutex_lock(&device_lists_mutex);
+    free_device_lists();
+    list_init(&g_render_devices);
+    list_init(&g_capture_devices);
+    g_default_sink[0] = g_default_source[0] = '\0';
+    build_device_cache(&p);
+    update_reported_default(eRender, g_default_sink, default_changed);
+    update_reported_default(eCapture, g_default_source, default_changed);
+    TRACE("refreshed: %u sinks default=%s, %u sources default=%s, default changed %#x\n",
+          list_count(&g_render_devices), debugstr_a(g_default_sink),
+          list_count(&g_capture_devices), debugstr_a(g_default_source), *default_changed);
+    pthread_mutex_unlock(&device_lists_mutex);
+    free_probe(&p);
+    return TRUE;
+}
+
+static NTSTATUS endpoint_change_wait(void *args)
+{
+    struct wait_endpoint_change_params *params = args;
+    UINT64 gen, now, first, last, deadline;
+
+    params->quit = FALSE;
+    params->default_changed = 0;
+    if (!params->timeout_ms)
+    {
+        params->generation = __atomic_load_n(&watch_generation, __ATOMIC_ACQUIRE);
+        params->result = S_OK;
+        return STATUS_SUCCESS;
+    }
+    if (!watch_start())
+    {
+        params->result = AUDCLNT_E_SERVICE_NOT_RUNNING;
+        return STATUS_SUCCESS;
+    }
+
+    deadline = monotonic_ns() + (UINT64)params->timeout_ms * 1000000;
+    pthread_mutex_lock(&watch_mutex);
+    for (;;)
+    {
+        if (__atomic_load_n(&watch_quit, __ATOMIC_ACQUIRE))
+            goto quit;
+        if (__atomic_load_n(&watch_dead, __ATOMIC_ACQUIRE))
+            goto dead;
+        gen = __atomic_load_n(&watch_generation, __ATOMIC_ACQUIRE);
+        if (__atomic_load_n(&disconnect_generation, __ATOMIC_ACQUIRE) !=
+            params->disconnect_generation)
+            goto disconnect;
+        if (gen != params->generation)
+            break;
+        if ((now = monotonic_ns()) >= deadline)
+        {
+            pthread_mutex_unlock(&watch_mutex);
+            params->result = S_FALSE;
+            return STATUS_SUCCESS;
+        }
+        watch_wait_until(min(now + WATCH_SLICE_NS, deadline));
+    }
+
+    /* A device arrives as a burst of globals; refresh once it settles. */
+    first = monotonic_ns();
+    for (;;)
+    {
+        if (__atomic_load_n(&watch_quit, __ATOMIC_ACQUIRE))
+            goto quit;
+        if (__atomic_load_n(&disconnect_generation, __ATOMIC_ACQUIRE) !=
+            params->disconnect_generation)
+            goto disconnect;
+        last = __atomic_load_n(&watch_last_event_ns, __ATOMIC_ACQUIRE);
+        now = monotonic_ns();
+        if (now - last >= WATCH_QUIET_NS || now - first >= WATCH_CAP_NS)
+            break;
+        watch_wait_until(min(last + WATCH_QUIET_NS, first + WATCH_CAP_NS));
+    }
+    gen = __atomic_load_n(&watch_generation, __ATOMIC_ACQUIRE);
+    pthread_mutex_unlock(&watch_mutex);
+
+    TRACE("endpoint change, generation %s -> %s\n",
+          wine_dbgstr_longlong(params->generation), wine_dbgstr_longlong(gen));
+    if (!refresh_device_cache(&params->default_changed))
+    {
+        params->result = AUDCLNT_E_SERVICE_NOT_RUNNING;
+        return STATUS_SUCCESS;
+    }
+    params->generation = gen;
+    params->result = S_OK;
+    return STATUS_SUCCESS;
+
+quit:
+    pthread_mutex_unlock(&watch_mutex);
+    params->quit = TRUE;
+    params->result = S_OK;
+    return STATUS_SUCCESS;
+dead:
+    pthread_mutex_unlock(&watch_mutex);
+    params->result = AUDCLNT_E_SERVICE_NOT_RUNNING;
+    return STATUS_SUCCESS;
+disconnect:
+    pthread_mutex_unlock(&watch_mutex);
+    params->result = S_OK;
+    return STATUS_SUCCESS;
+}
+
+/* A disconnect ends the wait before any refresh, so sessions hear of it first. */
+static NTSTATUS pipewire_wait_endpoint_change(void *args)
+{
+    struct wait_endpoint_change_params *params = args;
+    NTSTATUS status = endpoint_change_wait(params);
+
+    params->disconnect_generation = __atomic_load_n(&disconnect_generation, __ATOMIC_ACQUIRE);
+    return status;
+}
+
+static NTSTATUS pipewire_get_disconnect_reason(void *args)
+{
+    struct get_disconnect_reason_params *params = args;
+    struct pipewire_stream *stream = handle_get_stream(params->stream);
+    UINT32 disconnect = __atomic_load_n(&stream->disconnect, __ATOMIC_ACQUIRE);
+
+    params->result = disconnect ? S_OK : S_FALSE;
+    params->reason = disconnect ? disconnect - 1 : 0;
     return STATUS_SUCCESS;
 }
 
@@ -2101,6 +2746,25 @@ static NTSTATUS pipewire_get_prop_value(void *args)
             params->value->vt = VT_CLSID;
             params->value->puuid = params->buffer;
             *params->value->puuid = dev->container_id;
+            params->result = S_OK;
+        }
+        goto done;
+    }
+    if (IsEqualPropertyKey(*params->prop, DEVPKEY_Device_InstanceId) && dev->usb_vid)
+    {
+        char id[32];
+        int len = sprintf(id, "{1}.USB\\VID_%04X&PID_%04X", dev->usb_vid, dev->usb_pid) + 1;
+
+        if (*params->buffer_size < len * sizeof(WCHAR))
+        {
+            params->result = E_NOT_SUFFICIENT_BUFFER;
+            *params->buffer_size = len * sizeof(WCHAR);
+        }
+        else
+        {
+            params->value->vt = VT_LPWSTR;
+            params->value->pwszVal = params->buffer;
+            ntdll_umbstowcs(id, len, params->value->pwszVal, len);
             params->result = S_OK;
         }
         goto done;
@@ -2466,6 +3130,11 @@ static void on_stream_state_changed(void *data, enum pw_stream_state old,
         copy_cstr(stream->last_error, sizeof(stream->last_error), error);
         stream->pending_error = TRUE;
     }
+    /* A failed connect is create_stream's error, not a disconnect. */
+    if ((state == PW_STREAM_STATE_ERROR || state == PW_STREAM_STATE_UNCONNECTED) &&
+        (old == PW_STREAM_STATE_PAUSED || old == PW_STREAM_STATE_STREAMING))
+        stream_mark_disconnected(stream, core_dead ? DisconnectReasonServerShutdown
+                                                   : DisconnectReasonDeviceRemoval);
     if (pw_loop_global)
         pw_thread_loop_signal(pw_loop_global, false);
 }
@@ -2630,7 +3299,7 @@ static BOOL stream_valid(struct pipewire_stream *stream)
              debugstr_a(stream->last_error[0] ? stream->last_error : NULL));
         stream->pending_error = FALSE;
     }
-    if (!stream->pw)
+    if (!stream->pw || __atomic_load_n(&stream->disconnect, __ATOMIC_ACQUIRE))
         return FALSE;
     st = pw_stream_get_state(stream->pw, NULL);
     return st == PW_STREAM_STATE_PAUSED || st == PW_STREAM_STATE_STREAMING;
@@ -2756,6 +3425,7 @@ static HRESULT pipewire_stream_connect(struct pipewire_stream *stream, const cha
     const struct spa_pod *params[1];
     SIZE_T period_frames;
     char *app;
+    const char *role;
     static LONG stream_number;
     char media_name[32];
 
@@ -2787,12 +3457,25 @@ static HRESULT pipewire_stream_connect(struct pipewire_stream *stream, const cha
     pw_properties_setf(props, PW_KEY_NODE_LATENCY, "%u/%u",
                        (UINT32)period_frames, stream->info.rate);
     /* The synthetic default endpoint has an empty name; leaving target.object
-     * unset there lets PIPEWIRE_NODE route it, as libpipewire does itself. */
+     * unset there lets PIPEWIRE_NODE route it, as libpipewire does itself.
+     * A named endpoint's stream must fail when that node is missing, as it does
+     * on Windows, instead of being linked to another sink by the session
+     * manager: dont-reconnect covers removal while linked, dont-fallback a
+     * target absent at connect. The resulting stream error invalidates it. */
     if (device && device[0])
+    {
         pw_properties_set(props, PW_KEY_TARGET_OBJECT, device);
+        pw_properties_set(props, PW_KEY_NODE_DONT_RECONNECT, "true");
+        pw_properties_set(props, "node.dont-fallback", "true");
+    }
     if (stream->dataflow == eCapture &&
         ((stream->flags & AUDCLNT_STREAMFLAGS_LOOPBACK) || capture_sink))
         pw_properties_set(props, PW_KEY_STREAM_CAPTURE_SINK, "true");
+    /* The session manager moves a capture stream carrying the Communication
+     * role onto a Bluetooth headset's hands-free source, where the profile
+     * autoswitch no longer counts it. */
+    if (stream->dataflow == eRender && (role = media_role_from_category(stream->category)))
+        pw_properties_set(props, PW_KEY_MEDIA_ROLE, role);
 
     /* libpipewire copies this into media.name, which applets print next to
      * application.name, so the app name here would show up twice. */
@@ -3015,6 +3698,7 @@ static NTSTATUS pipewire_create_stream(void *args)
 
     stream->def_period = params->period;
     stream->flags = params->flags;
+    stream->category = params->category;
     stream->share = params->share;
     stream->mmdev_period_usec = params->period / 10;
 
@@ -3175,6 +3859,9 @@ static NTSTATUS pipewire_create_stream(void *args)
     }
 
 exit:
+    /* A daemon that is shutting down still accepts the connection. */
+    if (hr == AUDCLNT_E_ENDPOINT_CREATE_FAILED && core_dead)
+        hr = AUDCLNT_E_SERVICE_NOT_RUNNING;
     if (FAILED(params->result = hr))
     {
         if (stream->pw)
@@ -3312,7 +3999,7 @@ static void pipewire_read(struct pipewire_stream *stream)
     while ((slot = cap_claim_slot(stream, &idx, &seq)))
     {
         ACPacket *p, *next;
-        LARGE_INTEGER stamp, freq;
+        LARGE_INTEGER stamp;
 
         if (!(p = (ACPacket *)list_head(&stream->packet_free_head)))
         {
@@ -3332,8 +4019,8 @@ static void pipewire_read(struct pipewire_stream *stream)
         {
             stream->held_bytes += stream->period_bytes;
         }
-        NtQueryPerformanceCounter(&stamp, &freq);
-        p->qpcpos = (stamp.QuadPart * (INT64)10000000) / freq.QuadPart;
+        NtQueryPerformanceCounter(&stamp, NULL);
+        p->qpcpos = stamp.QuadPart;
         /* A skipped sequence means an eviction just before this slot;
          * slot->disc covers losses that remove no sequence.  cap_next_seq
          * starts at zero so slots evicted before the first claim count too. */
@@ -3555,7 +4242,7 @@ static NTSTATUS pipewire_start(void *args)
     if (!stream_valid(stream))
     {
         pw_thread_loop_unlock(pw_loop_global);
-        params->result = S_OK;
+        params->result = AUDCLNT_E_DEVICE_INVALIDATED;
         return STATUS_SUCCESS;
     }
 
@@ -3608,10 +4295,11 @@ static NTSTATUS pipewire_stop(void *args)
 
     TRACE("stream %p.\n", stream);
     pw_thread_loop_lock(pw_loop_global);
+    /* Windows treats a disconnected stream as stopped: Stop returns S_FALSE, Reset S_OK. */
     if (!stream_valid(stream))
     {
         pw_thread_loop_unlock(pw_loop_global);
-        params->result = AUDCLNT_E_DEVICE_INVALIDATED;
+        params->result = S_FALSE;
         return STATUS_SUCCESS;
     }
 
@@ -3711,7 +4399,7 @@ static NTSTATUS pipewire_reset(void *args)
     if (!stream_valid(stream))
     {
         pw_thread_loop_unlock(pw_loop_global);
-        params->result = AUDCLNT_E_DEVICE_INVALIDATED;
+        params->result = S_OK;
         return STATUS_SUCCESS;
     }
 
@@ -3912,6 +4600,13 @@ static NTSTATUS pipewire_release_render_buffer(void *args)
     BYTE *buffer;
 
     pw_thread_loop_lock(pw_loop_global);
+    if (!stream_valid(stream))
+    {
+        stream->locked = 0;
+        pw_thread_loop_unlock(pw_loop_global);
+        params->result = AUDCLNT_E_DEVICE_INVALIDATED;
+        return STATUS_SUCCESS;
+    }
     if (!stream->locked || !params->written_frames)
     {
         stream->locked = 0;
@@ -4028,6 +4723,13 @@ static NTSTATUS pipewire_release_capture_buffer(void *args)
     struct pipewire_stream *stream = handle_get_stream(params->stream);
 
     pw_thread_loop_lock(pw_loop_global);
+    if (!stream_valid(stream))
+    {
+        stream->locked = 0;
+        pw_thread_loop_unlock(pw_loop_global);
+        params->result = AUDCLNT_E_DEVICE_INVALIDATED;
+        return STATUS_SUCCESS;
+    }
     if (!stream->locked && params->done)
     {
         pw_thread_loop_unlock(pw_loop_global);
@@ -4185,9 +4887,9 @@ static NTSTATUS pipewire_get_position(void *args)
 
     if (params->qpctime)
     {
-        LARGE_INTEGER stamp, freq;
-        NtQueryPerformanceCounter(&stamp, &freq);
-        *params->qpctime = (stamp.QuadPart * (INT64)10000000) / freq.QuadPart;
+        LARGE_INTEGER stamp;
+        NtQueryPerformanceCounter(&stamp, NULL);
+        *params->qpctime = stamp.QuadPart;
     }
 
     params->result = S_OK;
@@ -4419,6 +5121,8 @@ const unixlib_entry_t __wine_unix_call_funcs[] =
     pipewire_not_implemented,
     pipewire_not_implemented,
     pipewire_not_implemented,
+    pipewire_wait_endpoint_change,
+    pipewire_get_disconnect_reason,
 };
 
 C_ASSERT(ARRAYSIZE(__wine_unix_call_funcs) == funcs_count);
@@ -4477,6 +5181,7 @@ static NTSTATUS pipewire_wow64_create_stream(void *args)
         HRESULT result;
         PTR32 channel_count;
         PTR32 stream;
+        AUDIO_STREAM_CATEGORY category;
     } *params32 = args;
     struct create_stream_params params =
     {
@@ -4489,7 +5194,8 @@ static NTSTATUS pipewire_wow64_create_stream(void *args)
         .period = params32->period,
         .fmt = ULongToPtr(params32->fmt),
         .channel_count = ULongToPtr(params32->channel_count),
-        .stream = ULongToPtr(params32->stream)
+        .stream = ULongToPtr(params32->stream),
+        .category = params32->category
     };
     pipewire_create_stream(&params);
     params32->result = params.result;
@@ -4912,6 +5618,8 @@ const unixlib_entry_t __wine_unix_call_wow64_funcs[] =
     pipewire_not_implemented,
     pipewire_not_implemented,
     pipewire_not_implemented,
+    pipewire_wait_endpoint_change,
+    pipewire_get_disconnect_reason,
 };
 
 C_ASSERT(ARRAYSIZE(__wine_unix_call_wow64_funcs) == funcs_count);

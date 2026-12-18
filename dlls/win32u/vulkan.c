@@ -468,6 +468,23 @@ HANDLE open_shared_resource_from_name( const WCHAR *name )
 }
 
 /* shared d3d12 fences helpers. */
+static int disable_d3d12_timeline(void)
+{
+    static int cached = -1;
+
+    if (cached == -1)
+    {
+        const char *sgi = getenv( "SteamGameId" );
+
+        cached  = sgi && (
+                !strcmp( sgi, "286690" )
+                || !strcmp( sgi, "287390" )
+            );
+        if (cached) FIXME( "Disabled d3d12 timeline support.\n" );
+    }
+    return cached;
+}
+
 static void d3d12_semaphore_lock( struct semaphore *semaphore )
 {
     if (semaphore->info.t) pthread_mutex_lock( &semaphore->info.t->mutex );
@@ -746,6 +763,8 @@ static void *signaller_worker( void *arg )
 
 static void register_sem_poll( struct vulkan_device *device, struct semaphore *semaphore )
 {
+    if (disable_d3d12_timeline()) return;
+
     pthread_mutex_lock( &device->signaller_mutex );
     if (!device->signaller_thread)
     {
@@ -785,6 +804,8 @@ static void update_sem_poll_wait_processed_locked( struct vulkan_device *device 
 static void unregister_sem_poll( struct vulkan_device *device, struct semaphore *semaphore )
 {
     struct list *entry;
+
+    if (disable_d3d12_timeline()) return;
 
     pthread_mutex_lock( &device->signaller_mutex );
     list_remove(&semaphore->poll_entry);
@@ -827,6 +848,13 @@ static void add_sem_wait_op( struct vulkan_device *device, struct semaphore *sem
     struct vulkan_instance *instance = device->physical_device->instance;
     struct pending_d3d12_fence_op *op;
 
+    if (disable_d3d12_timeline())
+    {
+        *phys_semaphore = semaphore->shared_sem;
+        *phys_wait_value = virtual_value;
+        return;
+    }
+
     pthread_mutex_lock( &device->signaller_mutex );
     LIST_FOR_EACH_ENTRY(op, &semaphore->pending_waits, struct pending_d3d12_fence_op, entry)
     {
@@ -868,6 +896,13 @@ static void add_sem_signal_op( struct vulkan_device *device, struct semaphore *s
     struct vulkan_instance *instance = device->physical_device->instance;
     struct pending_d3d12_fence_op *op;
     UINT64 value;
+
+    if (disable_d3d12_timeline())
+    {
+        *phys_semaphore = semaphore->shared_sem;
+        *phys_signal_value = virtual_value;
+        return;
+    }
 
     pthread_mutex_lock( &device->signaller_mutex );
     if ((op = get_free_fence_op( device )))
@@ -1423,6 +1458,33 @@ static void init_device_queues( struct vulkan_device *device, const VkDeviceQueu
     device->queue_count += create_info->queueCount;
 }
 
+/* Whether shaderFloat16 has to come from VK_KHR_shader_float16_int8, because the instance or the
+ * device is older than Vulkan 1.2 (DXVK-Sarek creates a Vulkan 1.1 instance for example). */
+static BOOL fs_hack_fsr_fp16_needs_ext( struct vulkan_physical_device *physical_device )
+{
+    return physical_device->api_version < VK_API_VERSION_1_2 || physical_device->instance->api_version < VK_API_VERSION_1_2;
+}
+
+/* Whether the half precision FSR shaders can be used. They need shaderFloat16 and shaderInt16, which
+ * are enabled on the device when this returns TRUE. */
+static BOOL fs_hack_fsr_fp16( struct vulkan_physical_device *physical_device )
+{
+    VkPhysicalDeviceShaderFloat16Int8Features float16_int8 = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_FLOAT16_INT8_FEATURES};
+    VkPhysicalDeviceFeatures2 features = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, .pNext = &float16_int8};
+    struct vulkan_instance *instance = physical_device->instance;
+    BOOL fp16;
+
+    if (!fs_hack_is_fsr( NULL, NULL, &fp16 ) || !fp16) return FALSE;
+
+    /* vkGetPhysicalDeviceFeatures2 is core since Vulkan 1.1, shaderFloat16 since Vulkan 1.2 */
+    if (physical_device->api_version < VK_API_VERSION_1_1 || instance->api_version < VK_API_VERSION_1_1) return FALSE;
+    if (fs_hack_fsr_fp16_needs_ext( physical_device ) && !physical_device->extensions.has_VK_KHR_shader_float16_int8) return FALSE;
+    if (!instance->p_vkGetPhysicalDeviceFeatures2) return FALSE;
+
+    instance->p_vkGetPhysicalDeviceFeatures2( physical_device->host.physical_device, &features );
+    return float16_int8.shaderFloat16 && features.features.shaderInt16;
+}
+
 static VkResult win32u_vkCreateDevice( VkPhysicalDevice client_physical_device, const VkDeviceCreateInfo *client_create_info,
                                        const VkAllocationCallbacks *allocator, VkDevice *client_device_ptr )
 {
@@ -1475,6 +1537,36 @@ static VkResult win32u_vkCreateDevice( VkPhysicalDevice client_physical_device, 
         {
             features.shaderStorageImageWriteWithoutFormat = VK_TRUE;
             create_info->pEnabledFeatures = &features;
+        }
+
+        /* Enable shaderFloat16 and shaderInt16 for the fp16 FSR shaders */
+        if (fs_hack_fsr_fp16( physical_device ))
+        {
+            VkPhysicalDeviceShaderFloat16Int8Features *float16_int8;
+            VkPhysicalDeviceVulkan12Features *vulkan12;
+
+            if (features2) features2->features.shaderInt16 = VK_TRUE;
+            if (create_info->pEnabledFeatures == &features) features.shaderInt16 = VK_TRUE;
+            if (fs_hack_fsr_fp16_needs_ext( physical_device )) device->extensions.has_VK_KHR_shader_float16_int8 = 1;
+
+            /* the chain may not hold both of these, use whichever the application provided */
+            if ((vulkan12 = (void *)find_next_struct( (const void *)create_info, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES )))
+                vulkan12->shaderFloat16 = VK_TRUE;
+            else if ((float16_int8 = (void *)find_next_struct( (const void *)create_info, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_FLOAT16_INT8_FEATURES )))
+                float16_int8->shaderFloat16 = VK_TRUE;
+            else
+            {
+                if (!(float16_int8 = mem_alloc( &pool, sizeof(*float16_int8) )))
+                {
+                    res = VK_ERROR_OUT_OF_HOST_MEMORY;
+                    goto failed;
+                }
+                float16_int8->sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_FLOAT16_INT8_FEATURES;
+                float16_int8->pNext = (void *)create_info->pNext;
+                float16_int8->shaderFloat16 = VK_TRUE;
+                float16_int8->shaderInt8 = VK_FALSE;
+                create_info->pNext = float16_int8;
+            }
         }
 }
 
@@ -2751,6 +2843,14 @@ out:
     return res;
 }
 
+/* With FSR the hack also runs at native resolution, where there is nothing to upscale: only RCAS
+ * runs, reading the user image directly, and the intermediate fsr images are not created. */
+static BOOL fs_hack_fsr_is_native( const struct swapchain *swapchain )
+{
+    return swapchain->extents.width == swapchain->host_extents.width &&
+           swapchain->extents.height == swapchain->host_extents.height;
+}
+
 static VkResult create_descriptor_set( struct vulkan_device *device, struct swapchain *swapchain, struct fs_hack_image *hack )
 {
     VkDescriptorImageInfo userDescriptorImageInfo = {0}, realDescriptorImageInfo = {0};
@@ -2802,7 +2902,7 @@ static VkResult create_descriptor_set( struct vulkan_device *device, struct swap
             return res;
         }
 
-        userDescriptorImageInfo.imageView = hack->fsr_view;
+        userDescriptorImageInfo.imageView = fs_hack_fsr_is_native( swapchain ) ? hack->user_view : hack->fsr_view;
 
         realDescriptorImageInfo.imageView = hack->swapchain_view;
 
@@ -2924,20 +3024,37 @@ static VkResult init_compute_state( struct vulkan_device *device, struct swapcha
 
     if (swapchain->upscaler.is_fsr)
     {
-        if (swapchain->upscaler.fsr.lite) {
-            if ((res = create_pipeline( device, swapchain, fsr_easu_lite_comp_spv, sizeof(fsr_easu_lite_comp_spv),
-                                        16 * sizeof(uint32_t) /* 4 * uvec4 */, &swapchain->fsr_easu_pipeline )))
+        if (swapchain->upscaler.fsr.fp16)
+        {
+            if (swapchain->upscaler.fsr.lite)
+                res = create_pipeline( device, swapchain, fsr_easu_lite_fp16_comp_spv, sizeof(fsr_easu_lite_fp16_comp_spv),
+                                       16 * sizeof(uint32_t) /* 4 * uvec4 */, &swapchain->fsr_easu_pipeline );
+            else
+                res = create_pipeline( device, swapchain, fsr_easu_fp16_comp_spv, sizeof(fsr_easu_fp16_comp_spv),
+                                       16 * sizeof(uint32_t) /* 4 * uvec4 */, &swapchain->fsr_easu_pipeline );
+            if (res) goto fail;
+
+            if ((res = create_pipeline( device, swapchain, fsr_rcas_fp16_comp_spv, sizeof(fsr_rcas_fp16_comp_spv),
+                                        8 * sizeof(uint32_t) /* uvec4 + ivec4 */, &swapchain->fsr_rcas_pipeline )))
                 goto fail;
         }
         else
         {
-            if ((res = create_pipeline( device, swapchain, fsr_easu_comp_spv, sizeof(fsr_easu_comp_spv),
-                                        16 * sizeof(uint32_t) /* 4 * uvec4 */, &swapchain->fsr_easu_pipeline )))
+            if (swapchain->upscaler.fsr.lite)
+                res = create_pipeline( device, swapchain, fsr_easu_lite_comp_spv, sizeof(fsr_easu_lite_comp_spv),
+                                       16 * sizeof(uint32_t) /* 4 * uvec4 */, &swapchain->fsr_easu_pipeline );
+            else
+                res = create_pipeline( device, swapchain, fsr_easu_comp_spv, sizeof(fsr_easu_comp_spv),
+                                       16 * sizeof(uint32_t) /* 4 * uvec4 */, &swapchain->fsr_easu_pipeline );
+            if (res) goto fail;
+
+            if ((res = create_pipeline( device, swapchain, fsr_rcas_comp_spv, sizeof(fsr_rcas_comp_spv),
+                                        8 * sizeof(uint32_t) /* uvec4 + ivec4 */, &swapchain->fsr_rcas_pipeline )))
                 goto fail;
         }
-        if ((res = create_pipeline( device, swapchain, fsr_rcas_comp_spv, sizeof(fsr_rcas_comp_spv),
-                                    8 * sizeof(uint32_t) /* uvec4 + ivec4 */, &swapchain->fsr_rcas_pipeline )))
-            goto fail;
+
+        /* at native resolution rcas reads the user image, no intermediate images needed */
+        if (fs_hack_fsr_is_native( swapchain )) goto fsr_images_done;
 
         /* create intermediate fsr images */
         for (i = 0; i < swapchain->n_images; ++i)
@@ -3044,6 +3161,7 @@ static VkResult init_compute_state( struct vulkan_device *device, struct swapcha
                 goto fail;
             }
         }
+fsr_images_done:
     }
 
     for (i = 0; i < swapchain->n_images; ++i)
@@ -3305,7 +3423,8 @@ static VkResult win32u_vkSetLatencySleepModeNV(VkDevice device, VkSwapchainKHR s
 static BOOL surface_get_fshack_dpi( struct surface *surface )
 {
     UINT dpi = NtUserGetDpiForWindow( surface->hwnd ), raw = NtUserGetWinMonitorDpi( surface->hwnd, MDT_RAW_DPI );
-    return fshack_enabled && dpi != raw ? raw : 0;
+    /* with FSR the hack also runs at native resolution, to apply the rcas sharpening */
+    return fshack_enabled && (dpi != raw || fs_hack_is_fsr( NULL, NULL, NULL )) ? raw : 0;
 }
 
 static VkResult win32u_vkCreateSwapchainKHR( VkDevice client_device, const VkSwapchainCreateInfoKHR *create_info,
@@ -3364,9 +3483,11 @@ static VkResult win32u_vkCreateSwapchainKHR( VkDevice client_device, const VkSwa
         if (!(capabilities.supportedUsageFlags & VK_IMAGE_USAGE_STORAGE_BIT))
             FIXME( "Swapchain does not support required VK_IMAGE_USAGE_STORAGE_BIT\n" );
 
-        swapchain->upscaler.is_fsr = fs_hack_is_fsr(&lite, &sharpness);
+        swapchain->upscaler.is_fsr = fs_hack_is_fsr(&lite, &sharpness, NULL);
         swapchain->upscaler.fsr.lite = lite;
         swapchain->upscaler.fsr.sharpness = sharpness;
+        swapchain->upscaler.fsr.fp16 = swapchain->upscaler.is_fsr && fs_hack_fsr_fp16( physical_device );
+        if (swapchain->upscaler.is_fsr) WARN( "Using %s FSR shaders\n", swapchain->upscaler.fsr.fp16 ? "fp16" : "fp32" );
         swapchain->host_extents = capabilities.minImageExtent;
         create_info_host.imageExtent = capabilities.minImageExtent;
         create_info_host.imageFormat = swapchain->upscaler.is_fsr ? VK_FORMAT_B8G8R8A8_SRGB: VK_FORMAT_B8G8R8A8_UNORM;
@@ -3738,6 +3859,98 @@ static VkResult record_compute_cmd( struct vulkan_device *device, struct swapcha
     return VK_SUCCESS;
 }
 
+/* rcas pass, reading the input bound in fsr_set and writing the swapchain image */
+static void record_rcas_pass(struct vulkan_device *device, struct swapchain *swapchain, struct fs_hack_image *hack)
+{
+    union
+    {
+        uint32_t uint[8];
+        float    fp[8];
+    } c;
+
+    c.fp[0] = exp2f(-swapchain->upscaler.fsr.sharpness);
+    c.uint[1] = 0;
+    /* the shader clamps texel loads to this, so it is the last valid texel */
+    c.uint[2] = swapchain->host_extents.width - 1;
+    c.uint[3] = swapchain->host_extents.height - 1;
+    c.uint[4] = 0;
+    c.uint[5] = 0;
+    c.uint[6] = 0 + swapchain->host_extents.width;
+    c.uint[7] = 0 + swapchain->host_extents.height;
+
+    bind_pipeline(device, hack->cmd, &swapchain->fsr_rcas_pipeline, hack->fsr_set, c.uint);
+
+    /* local sizes in shader are 8 */
+    device->p_vkCmdDispatch(hack->cmd, ceil(swapchain->host_extents.width / 8.),
+            ceil(swapchain->host_extents.height / 8.), 1);
+}
+
+/* FSR at native resolution: no upscaling, only the rcas sharpening pass, reading the user image */
+static VkResult record_rcas_cmd(struct vulkan_device *device, struct swapchain *swapchain, struct fs_hack_image *hack)
+{
+    VkImageMemoryBarrier barriers[2] = {{0}};
+    VkCommandBufferBeginInfo beginInfo = {0};
+    VkResult result;
+
+    TRACE("recording rcas command\n");
+
+    init_barrier(&barriers[0]);
+    init_barrier(&barriers[1]);
+
+    beginInfo.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+    beginInfo.flags = VK_COMMAND_BUFFER_USAGE_SIMULTANEOUS_USE_BIT;
+
+    device->p_vkBeginCommandBuffer(hack->cmd, &beginInfo);
+
+    /* transition user image from PRESENT_SRC to SHADER_READ */
+    barriers[0].oldLayout = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR;
+    barriers[0].newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+    barriers[0].image = hack->user_image;
+    barriers[0].srcAccessMask = 0;
+    barriers[0].dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+
+    /* transition swapchain image from whatever to GENERAL */
+    // just in case for future people: don't delete or merge these transitions,
+    // it breaks AMD (black screen) as it relies on them for DCC
+    barriers[1].oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+    barriers[1].newLayout = VK_IMAGE_LAYOUT_GENERAL;
+    barriers[1].image = hack->swapchain_image;
+    barriers[1].srcAccessMask = 0;
+    barriers[1].dstAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+
+    device->p_vkCmdPipelineBarrier(hack->cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
+                                         VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 0, NULL, 0, NULL, 2, barriers);
+
+    /* rcas pass */
+    record_rcas_pass(device, swapchain, hack);
+
+    /* transition swapchain image from GENERAL to PRESENT_SRC */
+    barriers[0].oldLayout = VK_IMAGE_LAYOUT_GENERAL;
+    barriers[0].newLayout = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR;
+    barriers[0].image = hack->swapchain_image;
+    barriers[0].srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+    barriers[0].dstAccessMask = 0;
+
+    /* transition user image from SHADER_READ back to PRESENT_SRC */
+    barriers[1].oldLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+    barriers[1].newLayout = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR;
+    barriers[1].image = hack->user_image;
+    barriers[1].srcAccessMask = 0;
+    barriers[1].dstAccessMask = 0;
+
+    device->p_vkCmdPipelineBarrier(hack->cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                                         VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, 0, 0, NULL, 0, NULL, 2, barriers);
+
+    result = device->p_vkEndCommandBuffer(hack->cmd);
+    if (result != VK_SUCCESS)
+    {
+        ERR("vkEndCommandBuffer: %d\n", result);
+        return result;
+    }
+
+    return VK_SUCCESS;
+}
+
 static VkResult record_fsr_cmd(struct vulkan_device *device, struct swapchain *swapchain, struct fs_hack_image *hack)
 {
     VkImageMemoryBarrier barriers[3] = {{0}};
@@ -3750,6 +3963,8 @@ static VkResult record_fsr_cmd(struct vulkan_device *device, struct swapchain *s
     VkResult result;
 
     TRACE("recording compute command\n");
+
+    if (fs_hack_fsr_is_native(swapchain)) return record_rcas_cmd(device, swapchain, hack);
 
     init_barrier(&barriers[0]);
     init_barrier(&barriers[1]);
@@ -3770,11 +3985,13 @@ static VkResult record_fsr_cmd(struct vulkan_device *device, struct swapchain *s
 
     /* storage image... */
     /* transition fsr image from whatever to GENERAL */
+    // just in case for future people: don't delete or merge the fsr/swapchain image
+    // transitions below, it breaks AMD (black screen) as it relies on them for DCC
     barriers[1].oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
     barriers[1].newLayout = VK_IMAGE_LAYOUT_GENERAL;
-    barriers[1].image = hack->swapchain_image;
+    barriers[1].image = hack->fsr_image;
     barriers[1].srcAccessMask = 0;
-    barriers[1].dstAccessMask = 0;
+    barriers[1].dstAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
 
     device->p_vkCmdPipelineBarrier( hack->cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
                                     VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 0, NULL, 0, NULL, 2, barriers );
@@ -3831,7 +4048,7 @@ static VkResult record_fsr_cmd(struct vulkan_device *device, struct swapchain *s
     /* transition fsr image from GENERAL to SHADER_READ */
     barriers[1].oldLayout = VK_IMAGE_LAYOUT_GENERAL;
     barriers[1].newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
-    barriers[1].image = hack->swapchain_image;
+    barriers[1].image = hack->fsr_image;
     barriers[1].srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
     barriers[1].dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
 
@@ -3840,30 +4057,17 @@ static VkResult record_fsr_cmd(struct vulkan_device *device, struct swapchain *s
     barriers[2].newLayout = VK_IMAGE_LAYOUT_GENERAL;
     barriers[2].image = hack->swapchain_image;
     barriers[2].srcAccessMask = 0;
-    barriers[2].dstAccessMask = 0;
+    barriers[2].dstAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
 
     device->p_vkCmdPipelineBarrier(hack->cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-                                         VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, 0, 0, NULL, 0, NULL, 3, barriers);
+                                         VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 0, NULL, 0, NULL, 3, barriers);
 
     /* 2nd pass (rcas) */
-
-    c.fp[0] = exp2f(-swapchain->upscaler.fsr.sharpness);
-    c.uint[2] = swapchain->host_extents.width;
-    c.uint[3] = swapchain->host_extents.height;
-    c.uint[4] = 0;
-    c.uint[5] = 0;
-    c.uint[6] = 0 + swapchain->host_extents.width;
-    c.uint[7] = 0 + swapchain->host_extents.height;
-
-    bind_pipeline(device, hack->cmd, &swapchain->fsr_rcas_pipeline, hack->fsr_set, c.uint);
-
-    /* local sizes in shader are 8 */
-    device->p_vkCmdDispatch(hack->cmd, ceil(swapchain->host_extents.width / 8.),
-            ceil(swapchain->host_extents.height / 8.), 1);
+    record_rcas_pass(device, swapchain, hack);
 
     /* transition swapchain image from GENERAL to PRESENT_SRC */
     barriers[0].oldLayout = VK_IMAGE_LAYOUT_GENERAL;
-    barriers[0].newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+    barriers[0].newLayout = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR;
     barriers[0].image = hack->swapchain_image;
     barriers[0].srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
     barriers[0].dstAccessMask = 0;
@@ -3983,7 +4187,6 @@ static VkResult win32u_vkQueuePresentKHR( VkQueue client_queue, const VkPresentI
         submit_info.pCommandBuffers = blit_cmds;
         submit_info.signalSemaphoreCount = 1;
         submit_info.pSignalSemaphores = &blit_sema;
-        device->p_vkQueueSubmit( queue->host.queue, 1, &submit_info, VK_NULL_HANDLE );
 
         if ((queue->device->low_latency_enabled) &&
             (present_id = win32u_vk_find_struct(present_info, PRESENT_ID_KHR)))
@@ -3993,6 +4196,8 @@ static VkResult win32u_vkQueuePresentKHR( VkQueue client_queue, const VkPresentI
             latencySubmitInfo.presentID = *present_id->pPresentIds;
             submit_info.pNext = &latencySubmitInfo;
         }
+
+        device->p_vkQueueSubmit( queue->host.queue, 1, &submit_info, VK_NULL_HANDLE );
 
         present_info->waitSemaphoreCount = 1;
         present_info->pWaitSemaphores = &blit_sema;
@@ -4455,6 +4660,9 @@ static VkResult win32u_vkGetSemaphoreCounterValue( VkDevice client_device, VkSem
 
     if (semaphore->info.type)
     {
+        if (disable_d3d12_timeline())
+            return device->p_vkGetSemaphoreCounterValue( device->host.device, semaphore->shared_sem, value );
+
         d3d12_semaphore_lock( semaphore );
         *value = semaphore->info.t->virtual_value;
         d3d12_semaphore_unlock( semaphore );
@@ -4470,6 +4678,9 @@ static VkResult win32u_vkGetSemaphoreCounterValueKHR( VkDevice client_device, Vk
 
     if (semaphore->info.type)
     {
+        if (disable_d3d12_timeline())
+            return device->p_vkGetSemaphoreCounterValue( device->host.device, semaphore->shared_sem, value );
+
         d3d12_semaphore_lock(semaphore);
         *value = semaphore->info.t->virtual_value;
         d3d12_semaphore_unlock(semaphore);
@@ -4487,9 +4698,9 @@ static VkResult win32u_vkSignalSemaphore( VkDevice client_device, const VkSemaph
     if (semaphore->info.type)
     {
         add_sem_signal_op( device, semaphore, signal_info->value, &host_info.semaphore, &host_info.value, TRUE );
-        return VK_SUCCESS;
+        if (!disable_d3d12_timeline()) return VK_SUCCESS;
     }
-    host_info.semaphore = semaphore->obj.host.semaphore;
+    else host_info.semaphore = semaphore->obj.host.semaphore;
     return device->p_vkSignalSemaphore( device->host.device, &host_info );
 }
 
@@ -4502,9 +4713,9 @@ static VkResult win32u_vkSignalSemaphoreKHR( VkDevice client_device, const VkSem
     if (semaphore->info.type)
     {
         add_sem_signal_op( device, semaphore, signal_info->value, &host_info.semaphore, &host_info.value, TRUE );
-        return VK_SUCCESS;
+        if (!disable_d3d12_timeline()) return VK_SUCCESS;
     }
-    host_info.semaphore = semaphore->obj.host.semaphore;
+    else host_info.semaphore = semaphore->obj.host.semaphore;
     return device->p_vkSignalSemaphoreKHR( device->host.device, &host_info );
 }
 

@@ -78,6 +78,8 @@ struct create_stream_params
     HRESULT result;
     UINT32 *channel_count;
     stream_handle *stream;
+    /* Last, so the wow64 thunks of drivers that ignore it stay valid. */
+    AUDIO_STREAM_CATEGORY category;
 };
 
 struct release_stream_params
@@ -319,6 +321,23 @@ struct aux_message_params
     UINT *err;
 };
 
+struct wait_endpoint_change_params
+{
+    UINT64 generation;
+    UINT64 disconnect_generation; /* in: last seen; out: current */
+    UINT32 timeout_ms;
+    BOOL quit;
+    HRESULT result;
+    UINT32 default_changed; /* (1 << EDataFlow) per flow whose default changed */
+};
+
+struct get_disconnect_reason_params
+{
+    stream_handle stream;
+    HRESULT result; /* S_OK: disconnected for reason; S_FALSE: still connected */
+    UINT32 reason;  /* AudioSessionDisconnectReason */
+};
+
 enum unix_funcs
 {
     process_attach,
@@ -358,5 +377,7 @@ enum unix_funcs
     midi_in_message,
     midi_notify_wait,
     aux_message,
+    wait_endpoint_change,
+    get_disconnect_reason,
     funcs_count
 };

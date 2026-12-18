@@ -1687,7 +1687,6 @@ static NTSTATUS query_property( struct disk_device *device, IRP *irp )
         }
         break;
     }
-
     default:
         FIXME( "Unsupported property %#x\n", query->PropertyId );
         status = STATUS_NOT_SUPPORTED;
