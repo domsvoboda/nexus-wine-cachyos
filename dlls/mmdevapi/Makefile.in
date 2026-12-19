@@ -5,6 +5,7 @@ DELAYIMPORTS = winmm
 UNIX_LIBS = $(PTHREAD_LIBS) -lm
 
 SOURCES = \
+	audio_state_monitor.c \
 	audiosessionmanager.c \
 	audiovolume.c \
 	client.c \
